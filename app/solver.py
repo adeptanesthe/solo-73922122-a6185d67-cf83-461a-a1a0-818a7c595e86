@@ -28,8 +28,8 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Callable, Optional
 
@@ -212,10 +212,16 @@ def solve_isotonic(segments: list[Segment]) -> list[Block]:
 class Solution:
     lo: int
     hi: int
-    block_ends: list[int]      # 每个块的右端点
+    block_ends: list[int]      # 每个修正块的右端点
     block_values: list[Fraction]
-    f_values: list[int]        # 每个块上的原估重 (块内 f 为常数)
+    f_values: list[int]        # 兼容保留: 每个修正块起点处的 f (块可能跨过树阈值)
     pinned_positions: set[int]
+    # 原估重专属的常数段画像 (右端点 + 段内各树叶值之和)。
+    # 它直接来自树阈值分段, 不随 PAVA 块合并/钳制变化: 修正块可以跨过
+    # 树的含水率阈值, 但原估重必须始终是查询刻度真正命中的叶值之和。
+    # 留空时 (旧的直接构造方式) original_estimate 回退到 f_values。
+    original_ends: list[int] = field(default_factory=list)
+    original_values: list[int] = field(default_factory=list)
 
     def locate(self, x: int) -> int:
         if not (self.lo <= x <= self.hi):
@@ -223,7 +229,21 @@ class Solution:
         # block_ends 为各块右端点 (升序); 第一个右端点 >= x 的块下标
         return bisect_right(self.block_ends, x - 1)
 
+    def _check_bounds(self, x: int) -> None:
+        if not (self.lo <= x <= self.hi):
+            raise ValueError(f"刻度 {x} 超出区间 [{self.lo}, {self.hi}]")
+
     def original_estimate(self, x: int) -> int:
+        """原估重 f(x): 所查刻度命中的各树叶值之和。
+
+        在原估重专属分段上二分, O(log 树阈值段数); 与修正块是否跨过
+        阈值无关, 因此补录锚点、修正块合并都不会改变这里的结果。
+        """
+        self._check_bounds(x)
+        if self.original_ends:
+            idx = bisect_left(self.original_ends, x)
+            return self.original_values[idx]
+        # 向后兼容: 未经 build_solution 构造、没有专属画像时的回退
         return self.f_values[self.locate(x)]
 
     def corrected_estimate(self, x: int) -> Fraction:
@@ -233,6 +253,23 @@ class Solution:
         idx = self.locate(x)
         left = self.lo if idx == 0 else self.block_ends[idx - 1] + 1
         return left, self.block_ends[idx]
+
+
+def build_original_profile(segments: list[Segment]) -> tuple[list[int], list[int]]:
+    """从基础常数段提取原估重画像 (压缩相邻同值段)。
+
+    基础段只由树阈值阶跃点与锚点切点产生, 每段 f 严格为常数;
+    锚点切点可能把同一个 f 段切开, 这里顺手合并相邻同值段。
+    """
+    ends: list[int] = []
+    values: list[int] = []
+    for seg in segments:
+        if values and values[-1] == seg.f:
+            ends[-1] = seg.hi
+        else:
+            ends.append(seg.hi)
+            values.append(seg.f)
+    return ends, values
 
 
 def build_solution(
@@ -245,6 +282,7 @@ def build_solution(
     """一站式: 分段 -> 有界 PAVA -> 可查询 Solution。矛盾时抛 ContradictionError。"""
     segments = build_segments(lo, hi, f_at, moisture_thresholds, anchors)
     blocks = solve_isotonic(segments)
+    original_ends, original_values = build_original_profile(segments)
     return Solution(
         lo=lo,
         hi=hi,
@@ -252,4 +290,6 @@ def build_solution(
         block_values=[b.value for b in blocks],
         f_values=[f_at(b.lo) for b in blocks],
         pinned_positions=set(anchors.keys()),
+        original_ends=original_ends,
+        original_values=original_values,
     )

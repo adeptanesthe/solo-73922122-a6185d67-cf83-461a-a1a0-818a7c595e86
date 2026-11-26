@@ -161,12 +161,17 @@ class TaskStore:
             raise ValueError(
                 f"查询刻度 {x} 超出区间 [{record.lo}, {record.hi}]"
             )
-        seg_lo, seg_hi = record.solution.segment_of(x)
+        # 关键并发约束: Solution 一旦发布即不可变, 补录只会整体替换
+        # record.solution。这里只读取一次并固定为局部快照, 随后段边界、
+        # 修正值、原估重全部出自同一版解; 查询与补录重叠时取更新前或
+        # 更新后的解都允许, 但不能混用两版 (例如新修正值配旧段边界)。
+        solution = record.solution
+        seg_lo, seg_hi = solution.segment_of(x)
         return {
             "task_id": record.id,
             "moisture": x,
-            "original_estimate": record.solution.original_estimate(x),
-            "corrected_estimate": float(record.solution.corrected_estimate(x)),
+            "original_estimate": solution.original_estimate(x),
+            "corrected_estimate": float(solution.corrected_estimate(x)),
             "segment_lo": seg_lo,
             "segment_hi": seg_hi,
         }

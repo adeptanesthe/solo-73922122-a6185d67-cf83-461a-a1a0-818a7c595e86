@@ -20,8 +20,10 @@ app/
   solver.py    核心求解器: 分段 + 锚点屏障 + 有界 PAVA (Fraction 精确运算)
   storage.py   进程内任务存储、补录事务 (先草稿重算, 失败不替换)
   main.py      FastAPI 路由
-tests/         pytest: 300 组随机实例与精确暴力 DP 最优解交叉验证等 22 项
-scripts/demo.py  仅标准库的端到端演示
+tests/         pytest: 300 组随机实例与精确暴力 DP 最优解交叉验证,
+               外加跨阈值原估重、快照同版与多线程并发补录回归 (共 50 项)
+scripts/demo.py             仅标准库的端到端演示
+scripts/concurrent_check.py 仅标准库的 HTTP 并发查询/补录核对
 Dockerfile, docker-compose.yml, requirements*.txt
 ```
 
@@ -38,7 +40,15 @@ Dockerfile, docker-compose.yml, requirements*.txt
    钳到边界常量——这是盒约束凸投影的精确最优解，全局 SSE 最小。
 4. **精确数值**：权重、求和、均值全部用 `fractions.Fraction`，仅 HTTP
    输出时转 `float`，因此修正值可以是小数且锚点值严格精确。
-5. **查询**：解保存为块右端点数组，查询刻度用二分定位，`O(log 段数)`。
+5. **查询**：修正解保存为块右端点数组，查询刻度用二分定位，`O(log 段数)`。
+   原估重另存一份**只由树阈值构成、不被 PAVA 块合并影响**的常数段画像
+   （`Solution.original_ends/original_values`），同样二分查询。因此即使某个
+   修正块跨过了树的含水率阈值，`original_estimate` 仍是所查刻度真正命中的
+   各树叶值之和，不会随修正块起点或补录而改变。
+6. **并发同版**：`Solution` 发布后不可变，补录只是整体替换 `record.solution`。
+   查询时只读取一次并固定为局部快照，段边界、修正值、原估重全部出自同一版解；
+   查询与补录重叠时取更新前或更新后的解都允许，但不会出现“新修正值配旧段边界”
+   的混版响应。补录成功返回后再发起的查询必然读到新解；`409` 矛盾补录不发布新解。
 
 ## HTTP 接口
 
@@ -96,6 +106,76 @@ Dockerfile, docker-compose.yml, requirements*.txt
 - 创建时自带矛盾锚点、区间超 10 亿、叶值/阈值非整数等 → `422`。
 - 任何 `409` 都先在草稿上重算，确认失败后**不替换**现有解。
 
+### 补录前后 curl 示例（跨阈值核对）
+
+下面这棵树在 `moisture<=5` 给 100、`6..9` 给 80、`>=10` 给 60。先建任务：
+
+```bash
+curl -s -X POST http://localhost:8000/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "gross_weight": 1000, "paper_type": "OCC", "lo": 0, "hi": 20,
+    "trees": [{
+      "feature": "moisture", "threshold": 5,
+      "left": {"value": 100},
+      "right": {"feature": "moisture", "threshold": 9,
+                "left": {"value": 80}, "right": {"value": 60}}
+    }]
+  }'
+# => {"id": "<TASK_ID>", ...}
+```
+
+补录前查 `moisture=12`（命中右右叶，原估重应为 60）：
+
+```bash
+curl -s "http://localhost:8000/tasks/<TASK_ID>/estimate?moisture=12"
+# => {"task_id":"...","moisture":12,"original_estimate":60,
+#     "corrected_estimate":60.0,"segment_lo":10,"segment_hi":20}
+```
+
+补录一个把邻近低估值向上钳住的锚点 `(15, 90)`：
+
+```bash
+curl -s -X POST "http://localhost:8000/tasks/<TASK_ID>/anchors" \
+  -H 'Content-Type: application/json' \
+  -d '{"anchors":[{"moisture":15,"measured_dry_weight":90}]}'
+# => 200, {"anchor_count":1,...}
+```
+
+补录后再查 `10/12/14`：修正块 `[6,14]=90` 跨过了树阈值阶跃点 `9 -> 10`，
+但原估重仍严格等于该刻度命中的叶值之和 `60`（修复前会错误地按修正块起点
+报成 `80`），且段边界与修正值同属新版解：
+
+```bash
+for x in 10 12 14; do
+  curl -s "http://localhost:8000/tasks/<TASK_ID>/estimate?moisture=$x"; echo
+done
+# {"moisture":10,"original_estimate":60,"corrected_estimate":90.0,"segment_lo":6,"segment_hi":14}
+# {"moisture":12,"original_estimate":60,"corrected_estimate":90.0,"segment_lo":6,"segment_hi":14}
+# {"moisture":14,"original_estimate":60,"corrected_estimate":90.0,"segment_lo":6,"segment_hi":14}
+```
+
+矛盾补录（同刻度 15 改成 50）返回 `409 anchor_contradiction`，原解保留：
+
+```bash
+curl -i -X POST "http://localhost:8000/tasks/<TASK_ID>/anchors" \
+  -H 'Content-Type: application/json' \
+  -d '{"anchors":[{"moisture":15,"measured_dry_weight":50}]}'
+# => HTTP/1.1 409 Conflict  ("error":"anchor_contradiction", ...)
+
+curl -s "http://localhost:8000/tasks/<TASK_ID>/estimate?moisture=15"
+# => {"moisture":15,"original_estimate":60,"corrected_estimate":90.0,
+#     "segment_lo":15,"segment_hi":15}   # 仍是补录成功后的 90
+```
+
+并发核对可直接跑（对已启动的服务，标准库实现，无需额外依赖）：
+
+```bash
+python3 scripts/concurrent_check.py
+# 16 读线程 x 150 次 + 24 组合法/矛盾补录:
+# 2400 queries, 24 x 200, 24 x 409, 0 x 5xx, 原估重/同版/单调性全部 PASS
+```
+
 ## 用 Docker Compose 启动
 
 ```bash
@@ -118,12 +198,22 @@ python3 -m venv .venv
 
 ## 自测结果
 
-- `pytest` 22 项全部通过，覆盖率 94%（见交付说明）。
+- `pytest` **50 项全部通过**（原 22 项 + `tests/test_estimate_fix.py` 28 个用例），
+  总覆盖率 94%，其中 `storage.py` 100%、`solver.py` 97%（见下）。
+- 新增回归覆盖：逐刻度（0..20）校验跨阈值补录后 `original_estimate` 仍是树叶值之和、
+  补录前后原估重不变、HTTP 全链路跨阈值、多树求和、10 亿刻度跨阈值画像仍只有 3 段；
+  一个确定性“段边界读取后插入换版”用例证明响应不会混版（该用例在旧实现上复现
+  `新修正值 95 != 旧版 90` 而失败）；8 读线程 + 写线程压测下 2400 个响应逐一能与
+  某个已发布 `Solution` 版本严格对上。
 - 求解器在 300 组随机小实例上与**精确暴力动态规划**的最小 SSE 逐项一致
   （容差 1e-8），并校验单调性与锚点精确性。
-- 10 亿刻度区间实测：求解仅产生个位数分段、毫秒级返回。
+- 10 亿刻度区间实测：建任务/补录重算均为毫秒级，求解只产生个位数分段；
+  HTTP 单点查询约 1–2 ms（含本机 HTTP 往返），算法本身为数次二分、微秒级。
 - `scripts/demo.py` 对真实 HTTP 服务跑通“补测前查询 → 补录 → 补测后查询
   → 两类矛盾补录被 409 拒绝 → 原结果保留”的完整链路。
+- `scripts/concurrent_check.py` 对真实 uvicorn 连跑多轮：2400 次并发查询 +
+  24 组合法补录（200）+ 24 组矛盾补录（409），无 5xx、无原估重错误、无混版，
+  风暴后 0..200 全刻度单调、锚点精确、段两端同段同值。
 
 ## 已知限制 / 未完成项
 
